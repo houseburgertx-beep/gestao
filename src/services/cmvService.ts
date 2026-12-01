@@ -89,7 +89,6 @@ export const TAKEAT_STORES: Record<string, { id: string; name: string }> = {
   foodpark: { id: "92142", name: "House Food Park" },
   itamaraju: { id: "142083", name: "House Food Park Itamaraju" },
   central: { id: "121908", name: "Central Alimentos" },
-  tios: { id: "166711", name: "Tios Rockets Pizzaria" },
 };
 
 let cachedToken: { token: string; expiresAt: number } | null = null;

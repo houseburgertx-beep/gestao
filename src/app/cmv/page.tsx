@@ -49,7 +49,6 @@ const STORE_TABS = [
   { id: "foodpark", label: "House Food Park" },
   { id: "itamaraju", label: "House Food Park Itamaraju" },
   { id: "central", label: "Central Alimentos" },
-  { id: "tios", label: "Tios Rockets Pizzaria" },
 ];
 
 interface CostCenterConfig {
