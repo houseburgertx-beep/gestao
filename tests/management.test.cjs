@@ -1451,6 +1451,84 @@ test("Chaves PIX salvas no fechamento: isola estritamente por loja sem misturar 
   }
 });
 
+test("CMV / Centros de Custo: respeita estritamente a categoria oficial da Takeat sem roubar Materia Prima ou Embalagem pelo fornecedor Central de Producao", () => {
+  const cmvSrc = fs.readFileSync(path.join(__dirname, "../src/services/cmvService.ts"), "utf8");
+  const start = cmvSrc.indexOf("function round2(");
+  const end = cmvSrc.indexOf("export async function getTakeatAccessToken(");
+  const helpersSrc = cmvSrc.slice(start, end);
+  const classifyStart = cmvSrc.indexOf("export function classifyCostCenter(");
+  const classifyEnd = cmvSrc.indexOf("function splitDateInterval(");
+  const classifySrc = cmvSrc.slice(classifyStart, classifyEnd);
+  const rangeStart = cmvSrc.indexOf("export function toBahiaReportIsoRange(");
+  const rangeEnd = cmvSrc.indexOf("export async function fetchTakeatStoreOfficialRevenue(");
+  const rangeSrc = cmvSrc.slice(rangeStart, rangeEnd);
+
+  const compiled = ts.transpileModule(
+    `${helpersSrc}\n${classifySrc}\n${rangeSrc}`,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }
+  ).outputText;
+  const mod = { exports: {} };
+  new Function("module", "exports", compiled)(mod, mod.exports);
+
+  const { classifyCostCenter, normalizeTakeatCategoryName, isoToBahiaDate, toBahiaReportIsoRange } = mod.exports;
+
+  // Caso critico real: compra de Materia Prima e Embalagem feita junto ao fornecedor CENTRAL DE PRODUCAO
+  assert.equal(
+    classifyCostCenter("Insumos: Matéria Prima", "batata frita, presunto, ketchup heinz", "CENTRAL DE PRODUÇÃO"),
+    "mPrima"
+  );
+  assert.equal(
+    classifyCostCenter("Insumos: Embalagem", "saco kraft, papel acoplado, palito", "CENTRAL DE PRODUÇÃO"),
+    "embalagem"
+  );
+  assert.equal(
+    classifyCostCenter("Insumos: Embalagens", "caixa house burguer", "CENTRAL ALIMENTOS"),
+    "embalagem"
+  );
+  assert.equal(
+    classifyCostCenter("Insumos: Bebida", "agua mineral", "CENTRAL DE PRODUÇÃO"),
+    "bebida"
+  );
+  assert.equal(
+    classifyCostCenter("Insumos: Suco", "polpa de maracuja", "CENTRAL DE PRODUÇÃO"),
+    "suco"
+  );
+  // Nao pode roubar Materia Prima por palavra solta na descricao
+  assert.equal(
+    classifyCostCenter("Insumos: Matéria Prima", "pote de maionese e suco de limao", "ATACADÃO"),
+    "mPrima"
+  );
+  // Somente quando o centro de custo oficial for Central de Producao
+  assert.equal(
+    classifyCostCenter("Insumos: Central de Produção", "carne blend, costela, pao brioche", "CENTRAL DE PRODUÇÃO"),
+    "cProducao"
+  );
+  // Centros reais da Central e Tios Rockets
+  assert.equal(classifyCostCenter("BEBIDAS: Refrigerantes", "coca cola", ""), "bebida");
+  assert.equal(classifyCostCenter("Produtos para Revendas: Bebidas Alcoólicas", "heineken", ""), "bebida");
+  assert.equal(classifyCostCenter("FORNECEDORES: Embalagens", "caixas", ""), "embalagem");
+  assert.equal(classifyCostCenter("FORNECEDORES: Queijo", "mussarela", ""), "mPrima");
+  assert.equal(classifyCostCenter("frango: Carnes", "peito", ""), "mPrima");
+  assert.equal(classifyCostCenter("katupiri: Congelados", "requeijao", ""), "mPrima");
+  assert.equal(classifyCostCenter("keijo: Laticínios", "cheddar", ""), "mPrima");
+  assert.equal(classifyCostCenter("Insumos: Laticínios", "manteiga", ""), "mPrima");
+  assert.equal(classifyCostCenter("Insumos: Mercearia", "sal", ""), "mPrima");
+  // Outras despesas nunca entram em CMV por engano
+  assert.equal(classifyCostCenter("Administrativo - Geral: Motoboy", "MOTOBOY", "CENTRAL DE PRODUÇÃO"), "outros");
+  assert.equal(classifyCostCenter("Material de Consumo: Limpeza ", "detergente", ""), "outros");
+  assert.equal(classifyCostCenter("Impostos, Taxas e Tarifas: Taxa Ifood", "TAXA IFOOD", ""), "outros");
+
+  // Normalizacao de espacos e fuso da Bahia (UTC-3)
+  assert.equal(normalizeTakeatCategoryName("Material de Consumo:  Limpeza "), "Material de Consumo: Limpeza");
+  assert.equal(isoToBahiaDate("2026-11-30T02:57:39.645Z"), "2026-11-29");
+  assert.equal(isoToBahiaDate("2026-11-23T02:46:39.528Z"), "2026-11-22");
+  assert.deepEqual(toBahiaReportIsoRange("2026-11-23", "2026-11-29"), {
+    startIso: "2026-11-23T03:00:00.000Z",
+    endIso: "2026-11-30T02:59:59.999Z",
+  });
+});
+
+
 
 
 

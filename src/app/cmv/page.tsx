@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
   Calendar,
   RefreshCw,
@@ -162,20 +162,34 @@ interface DetailTarget {
   icon?: React.ElementType;
 }
 
+function formatLocalYmd(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 export default function CmvPage() {
   const { currentUnit } = useUnit();
+  const requestSeqRef = useRef(0);
 
-  // Estados de Período
+  // Estados de Período (fuso local/Bahia, sem salto UTC após 21h)
   const [startDate, setStartDate] = useState(() => {
     const d = new Date();
     d.setDate(d.getDate() - 6);
-    return d.toISOString().split("T")[0];
+    return formatLocalYmd(d);
   });
-  const [endDate, setEndDate] = useState(() => new Date().toISOString().split("T")[0]);
+  const [endDate, setEndDate] = useState(() => formatLocalYmd(new Date()));
   const [dateType, setDateType] = useState<"due_date" | "competence_date">("due_date");
 
-  // Loja selecionada
-  const [selectedUnit, setSelectedUnit] = useState<string>("eunapolis");
+  // Loja selecionada (já inicia sincronizada com UnitContext para evitar race condition)
+  const [selectedUnit, setSelectedUnit] = useState<string>(() => {
+    if (currentUnit && currentUnit !== "all") {
+      const match = STORE_TABS.find((t) => t.id === currentUnit);
+      if (match) return match.id;
+    }
+    return "eunapolis";
+  });
 
   // Centros de custo principais que fazem parte da soma (Checkboxes)
   const [activeCenters, setActiveCenters] = useState<Record<CostCenterKey, boolean>>({
@@ -221,18 +235,23 @@ export default function CmvPage() {
     }
   }, [currentUnit]);
 
-  // Função para buscar dados
+  // Função para buscar dados (protegida contra respostas atrasadas de consultas anteriores)
   const loadData = async () => {
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const json = await fetchCmvData(startDate, endDate, selectedUnit, dateType);
+      if (seq !== requestSeqRef.current) return;
       setData(json);
     } catch (err: any) {
+      if (seq !== requestSeqRef.current) return;
       console.error("Erro ao buscar CMV:", err);
       setError(err.message || "Falha ao carregar dados de CMV da Takeat.");
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -244,7 +263,7 @@ export default function CmvPage() {
     setSelectedOutrosSubcategories({});
   }, [startDate, endDate, selectedUnit, dateType]);
 
-  // Presets rápidos de data
+  // Presets rápidos de data (fuso local/Bahia)
   const handlePreset = (type: "estaSemana" | "semanaPassada" | "esteMes" | "mesPassado") => {
     const now = new Date();
     if (type === "estaSemana") {
@@ -252,8 +271,8 @@ export default function CmvPage() {
       const day = start.getDay();
       const diff = start.getDate() - day + (day === 0 ? -6 : 1);
       start.setDate(diff);
-      setStartDate(start.toISOString().split("T")[0]);
-      setEndDate(now.toISOString().split("T")[0]);
+      setStartDate(formatLocalYmd(start));
+      setEndDate(formatLocalYmd(now));
     } else if (type === "semanaPassada") {
       const end = new Date(now);
       const day = end.getDay();
@@ -262,17 +281,17 @@ export default function CmvPage() {
       mondayLastWeek.setDate(diffToMonday - 7);
       const sundayLastWeek = new Date(now);
       sundayLastWeek.setDate(diffToMonday - 1);
-      setStartDate(mondayLastWeek.toISOString().split("T")[0]);
-      setEndDate(sundayLastWeek.toISOString().split("T")[0]);
+      setStartDate(formatLocalYmd(mondayLastWeek));
+      setEndDate(formatLocalYmd(sundayLastWeek));
     } else if (type === "esteMes") {
       const start = new Date(now.getFullYear(), now.getMonth(), 1);
-      setStartDate(start.toISOString().split("T")[0]);
-      setEndDate(now.toISOString().split("T")[0]);
+      setStartDate(formatLocalYmd(start));
+      setEndDate(formatLocalYmd(now));
     } else if (type === "mesPassado") {
       const start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
       const end = new Date(now.getFullYear(), now.getMonth(), 0);
-      setStartDate(start.toISOString().split("T")[0]);
-      setEndDate(end.toISOString().split("T")[0]);
+      setStartDate(formatLocalYmd(start));
+      setEndDate(formatLocalYmd(end));
     }
   };
 
@@ -891,9 +910,9 @@ export default function CmvPage() {
                       {effectiveCmvPercent === 0 ? (
                         <span>Aguardando dados da Takeat</span>
                       ) : effectiveCmvPercent < 35 ? (
-                        <span>● Folga de <strong className="underline">{cmvSafetyMargin.toFixed(2).replace(".", ",")}%</strong> até o teto de 35%</span>
+                        <span>Folga de <strong className="underline">{cmvSafetyMargin.toFixed(2).replace(".", ",")}%</strong> até o teto de 35%</span>
                       ) : (
-                        <span>⚠️ Excesso de <strong className="underline">+{Math.abs(cmvSafetyMargin).toFixed(2).replace(".", ",")}%</strong> acima da meta</span>
+                        <span>Excesso de <strong className="underline">+{Math.abs(cmvSafetyMargin).toFixed(2).replace(".", ",")}%</strong> acima da meta</span>
                       )}
                     </p>
                     <span className={`text-[11px] ${cmvTheme.subColor} font-medium shrink-0`}>
@@ -1040,11 +1059,16 @@ export default function CmvPage() {
                       </div>
                     )}
 
-                    {!manualFaturamento && data?.summary.channels && (data.summary.channels.table > 0 || data.summary.channels.delivery > 0 || data.summary.channels.ifood > 0) && (
+                    {!manualFaturamento && data?.summary.channels && (data.summary.channels.table > 0 || data.summary.channels.balcony > 0 || data.summary.channels.delivery > 0 || data.summary.channels.ifood > 0) && (
                       <div className="flex flex-wrap items-center gap-1.5 my-2">
                         {data.summary.channels.table > 0 && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#10B981]/15 text-[11px] font-bold text-[#065F46]">
                             <span className="font-medium opacity-80">Mesas:</span> {formatBRL(data.summary.channels.table)}
+                          </span>
+                        )}
+                        {data.summary.channels.balcony > 0 && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#10B981]/15 text-[11px] font-bold text-[#065F46]">
+                            <span className="font-medium opacity-80">Balcão:</span> {formatBRL(data.summary.channels.balcony)}
                           </span>
                         )}
                         {data.summary.channels.delivery > 0 && (
@@ -1063,7 +1087,7 @@ export default function CmvPage() {
 
                   <p className="text-xs text-[#3D7A65] font-medium pt-2 border-t border-black/[0.05]">
                     {manualFaturamento
-                      ? "⚠️ Ajustado manualmente (recalculando CMV em tempo real)."
+                      ? "Ajustado manualmente (recalculando CMV em tempo real)."
                       : "Receita oficial de vendas registrada no Gestor Takeat no período."}
                   </p>
                 </div>
@@ -1461,17 +1485,17 @@ export default function CmvPage() {
                   onChange={(e) => setTableFilter(e.target.value)}
                   className="h-10 px-3.5 rounded-xl text-xs bg-white border border-[#D1D5DB] text-[#111827] font-semibold focus:ring-2 focus:ring-[#007AFF] shadow-xs transition-all cursor-pointer focus:outline-none"
                 >
-                  <option value="all_entries">🌐 Todos os Lançamentos</option>
-                  <option value="selected_cmv">✓ Apenas Centros na Soma</option>
-                  <option value="cProducao">🏭 Central de Produção</option>
-                  <option value="mPrima">🥩 Matéria Prima</option>
-                  <option value="embalagem">📦 Embalagem</option>
-                  <option value="bebida">🍷 Bebida</option>
-                  <option value="suco">🥤 Suco</option>
-                  <option value="outros">🧾 Outras Despesas (Geral)</option>
+                  <option value="all_entries">Todos os Lançamentos</option>
+                  <option value="selected_cmv">Apenas Centros na Soma</option>
+                  <option value="cProducao">Central de Produção</option>
+                  <option value="mPrima">Matéria Prima</option>
+                  <option value="embalagem">Embalagem</option>
+                  <option value="bebida">Bebida</option>
+                  <option value="suco">Suco</option>
+                  <option value="outros">Outras Despesas (Geral)</option>
                   {outrosSubcategories.map((sub) => (
                     <option key={`opt-${sub.rawCategory}`} value={`sub:${sub.rawCategory}`}>
-                      ↳ {sub.label}
+                      - {sub.label}
                     </option>
                   ))}
                 </select>
@@ -1521,7 +1545,7 @@ export default function CmvPage() {
                           <td className="py-3 px-3.5 text-[#6B7280] font-semibold whitespace-nowrap">
                             {formatDateDisplay(
                               dateType === "competence_date"
-                                ? item.competenceDate
+                                ? item.competenceDate || item.dueDate
                                 : item.dueDate
                             )}
                           </td>
@@ -1640,7 +1664,9 @@ export default function CmvPage() {
                           </td>
                           <td className="py-2 px-2.5 text-[#8E8E93] whitespace-nowrap">
                             {formatDateDisplay(
-                              dateType === "competence_date" ? item.competenceDate : item.dueDate
+                              dateType === "competence_date"
+                                ? item.competenceDate || item.dueDate
+                                : item.dueDate
                             )}
                           </td>
                           <td

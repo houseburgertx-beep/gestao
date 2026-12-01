@@ -1,6 +1,6 @@
 import { store as managementStore } from "@/services/store";
 import { getDefaultTakeatCredentials } from "@/config/takeatCredentials";
-import { fetchTakeatGeneralCards } from "@/services/takeatService";
+import { authenticateTakeat, fetchTakeatGeneralCards } from "@/services/takeatService";
 
 export type CostCenterKey =
   | "bebida"
@@ -90,6 +90,39 @@ export const TAKEAT_STORES: Record<string, { id: string; name: string }> = {
 };
 
 let cachedToken: { token: string; expiresAt: number } | null = null;
+const cachedPdvStoreTokens = new Map<string, { token: string; expiresAt: number }>();
+
+function round2(val: number): number {
+  return Math.round((Number(val) || 0) * 100) / 100;
+}
+
+function normalizeMatchText(value: string): string {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s*:\s*/g, ": ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function normalizeTakeatCategoryName(rawCategory: string = ""): string {
+  const cleaned = String(rawCategory || "")
+    .replace(/\s*:\s*/g, ": ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || "Sem categoria";
+}
+
+export function isoToBahiaDate(value: string | null | undefined): string {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return raw.slice(0, 10);
+  // America/Bahia é UTC-3 fixo o ano inteiro (sem horário de verão)
+  return new Date(ms - 3 * 3600 * 1000).toISOString().slice(0, 10);
+}
 
 export async function getTakeatAccessToken(): Promise<string> {
   const now = Date.now();
@@ -146,101 +179,166 @@ export async function getTakeatAccessToken(): Promise<string> {
   return data.access_token;
 }
 
+async function getTakeatPdvToken(storeSlug: string): Promise<string | null> {
+  const creds = getDefaultTakeatCredentials(storeSlug);
+  if (!creds) return null;
+
+  const now = Date.now();
+  const cached = cachedPdvStoreTokens.get(storeSlug);
+  if (cached && cached.expiresAt > now + 60000) {
+    return cached.token;
+  }
+
+  if (creds.token) {
+    cachedPdvStoreTokens.set(storeSlug, {
+      token: creds.token,
+      expiresAt: now + 15 * 60 * 1000,
+    });
+    return creds.token;
+  }
+
+  if (creds.email && creds.password) {
+    try {
+      const auth = await authenticateTakeat(creds.email, creds.password);
+      if (auth?.token) {
+        cachedPdvStoreTokens.set(storeSlug, {
+          token: auth.token,
+          expiresAt: now + 20 * 60 * 1000,
+        });
+        return auth.token;
+      }
+    } catch {}
+  }
+
+  return null;
+}
+
 /**
- * Classifica qualquer despesa em um dos centros:
- * - bebida
- * - embalagem
- * - mPrima (Matéria Prima)
- * - cProducao (Central de Produção)
- * - suco
- * - outros (Motoboys, Administrativo, Predial, Limpeza, etc.)
+ * Classifica cada despesa respeitando 100% o Centro de Custo oficial cadastrado na Takeat.
+ *
+ * REGRA CRÍTICA DE FIDELIDADE:
+ * - Quando o lançamento possui um Centro de Custo explícito na Takeat (ex.: "Insumos: Matéria Prima",
+ *   "Insumos: Embalagem", "Insumos: Bebida", "Insumos: Suco", "Insumos: Central de Produção"),
+ *   NUNCA sobrescrevemos pelo nome do fornecedor (ex.: fornecedor "CENTRAL DE PRODUÇÃO" vendendo
+ *   Matéria Prima ou Embalagem) nem por palavras soltas na descrição.
+ * - Heurísticas em descrição/fornecedor só são usadas se a categoria vier vazia ou genérica ("Insumos").
  */
 export function classifyCostCenter(
   rawCategory: string = "",
   description: string = "",
   provider: string = ""
 ): CostCenterKey {
-  const cat = (rawCategory || "").toLowerCase().trim();
-  const desc = (description || "").toLowerCase().trim();
-  const prov = (provider || "").toLowerCase().trim();
+  const cat = normalizeMatchText(rawCategory);
+  const parts = cat.split(":").map((p) => p.trim()).filter(Boolean);
+  const group = parts.length > 1 ? parts[0] : "";
+  const sub = parts.length > 1 ? parts[parts.length - 1] : cat;
 
-  // 1. SUCO (Permite inclusão/exclusão dinâmica pelo usuário)
-  if (cat.includes("suco") || (cat.includes("insumos") && desc.includes("suco"))) {
-    return "suco";
+  // 1. Centros de custo explícitos na Takeat (fidelidade absoluta à categoria oficial)
+  if (cat && cat !== "sem categoria" && cat !== "insumos") {
+    // 1.1 SUCO
+    if (sub === "suco" || sub === "sucos" || cat.includes("suco")) {
+      return "suco";
+    }
+
+    // 1.2 CENTRAL DE PRODUÇÃO (somente quando o CENTRO DE CUSTO for Central de Produção)
+    if (
+      sub === "central de producao" ||
+      sub === "c producao" ||
+      sub === "c. producao" ||
+      sub === "central alimentos" ||
+      sub === "central" ||
+      sub === "producao" ||
+      cat.includes("central de producao") ||
+      cat.includes("c producao") ||
+      cat.includes("c. producao") ||
+      cat.includes("central alimentos")
+    ) {
+      return "cProducao";
+    }
+
+    // 1.3 BEBIDA
+    if (
+      sub === "bebida" ||
+      sub === "bebidas" ||
+      sub.includes("bebida") ||
+      sub.includes("refrigerante") ||
+      sub.includes("cerveja") ||
+      sub.includes("destilado") ||
+      group === "bebidas" ||
+      group === "refrigerante" ||
+      cat.includes("produtos para revendas: refrigerante") ||
+      cat.includes("produtos para revendas: bebida")
+    ) {
+      return "bebida";
+    }
+
+    // 1.4 EMBALAGEM
+    if (
+      sub === "embalagem" ||
+      sub === "embalagens" ||
+      sub.includes("embalag")
+    ) {
+      return "embalagem";
+    }
+
+    // 1.5 MATÉRIA PRIMA (insumos diretos de cozinha / alimentos)
+    if (
+      sub === "materia prima" ||
+      sub.includes("materia prima") ||
+      cat.includes("fornecedores: carne") ||
+      cat.includes("fornecedores: bacon") ||
+      cat.includes("fornecedores: batata") ||
+      cat.includes("fornecedores: frango") ||
+      cat.includes("fornecedores: queijo") ||
+      cat.includes("fornecedores: materia prima") ||
+      group === "frango" ||
+      group === "keijo" ||
+      group === "katupiri" ||
+      (group === "insumos" &&
+        !sub.includes("limpeza") &&
+        !sub.includes("escritorio") &&
+        !sub.includes("utensilio"))
+    ) {
+      return "mPrima";
+    }
+
+    // Qualquer outra categoria explícita cadastrada na Takeat (Motoboy, Aluguel, Taxa iFood, Limpeza, etc.)
+    return "outros";
   }
 
-  // 2. CENTRAL DE PRODUÇÃO (Garante identificação precisa em categoria, descrição ou fornecedor)
+  // 2. Fallback apenas para lançamentos sem subcategoria (categoria vazia ou genérica "Insumos")
+  const desc = normalizeMatchText(description);
+  const prov = normalizeMatchText(provider);
+
+  if (desc.includes("suco")) return "suco";
   if (
-    cat.includes("central de produção") ||
-    cat.includes("central de producao") ||
-    cat.includes("c produção") ||
-    cat.includes("c producao") ||
-    cat.includes("c. produção") ||
-    cat.includes("c. producao") ||
-    cat.includes("central alimentos") ||
-    cat === "central de produção" ||
-    cat === "central de producao" ||
-    cat === "c produção" ||
-    cat === "c producao" ||
-    cat === "central" ||
-    cat === "produção" ||
-    cat === "producao" ||
-    (cat.includes("insumos") && (desc.includes("central de produção") || desc.includes("central de producao") || desc.includes("c produção") || desc.includes("c producao"))) ||
-    prov.includes("central de produção") ||
+    desc.includes("central de producao") ||
+    desc.includes("c producao") ||
     prov.includes("central de producao") ||
     prov.includes("central alimentos")
   ) {
     return "cProducao";
   }
-
-  // 3. BEBIDA
   if (
-    cat.includes("insumos: bebida") ||
-    cat.includes("refrigerante: bebida") ||
-    cat.includes("produtos para revendas: refrigerantes") ||
-    cat === "bebida" ||
-    cat === "bebidas" ||
-    cat.includes("refrigerante") ||
-    cat.includes("cerveja") ||
-    cat.includes("destilados") ||
-    (cat.includes("insumos") && (desc.includes("refrigerante") || desc.includes("cachaça") || desc.includes("cerveja") || desc.includes("água mineral") || desc.includes("agua mineral")))
+    desc.includes("refrigerante") ||
+    desc.includes("cerveja") ||
+    desc.includes("cachaca") ||
+    desc.includes("agua mineral")
   ) {
     return "bebida";
   }
-
-  // 4. EMBALAGEM
   if (
-    cat.includes("insumos: embalagem") ||
-    cat.includes("insumos: embalagens") ||
-    cat.includes("embalagem") ||
-    cat.includes("embalagens") ||
-    cat.includes("fornecedores: embalagens") ||
-    (cat.includes("insumos") && (desc.includes("embalagem") || desc.includes("copo") || desc.includes("sacola") || desc.includes("caixa scooby") || desc.includes("pote") || desc.includes("pazinha")))
+    desc.includes("embalagem") ||
+    desc.includes("copo") ||
+    desc.includes("sacola") ||
+    desc.includes("caixa scooby") ||
+    desc.includes("pote") ||
+    desc.includes("pazinha")
   ) {
     return "embalagem";
   }
+  if (cat === "insumos") return "mPrima";
 
-  // 5. MATÉRIA PRIMA (insumos de cozinha e matérias primas alimentícias diretas)
-  if (
-    cat.includes("matéria prima") ||
-    cat.includes("materia prima") ||
-    cat.includes("fornecedores: materia prima") ||
-    cat.includes("fornecedores: carne") ||
-    cat.includes("fornecedores: bacon") ||
-    cat.includes("fornecedores: batata") ||
-    cat.includes("fornecedores: frango") ||
-    cat.includes("fornecedores: queijo") ||
-    cat.includes("insumos: carnes") ||
-    cat.includes("insumos: congelados") ||
-    cat.includes("frango: congelados") ||
-    cat.includes("keijo: congelados") ||
-    cat.includes("insumos: queijo") ||
-    (cat.includes("insumos") && !cat.includes("limpeza") && !cat.includes("escritório"))
-  ) {
-    return "mPrima";
-  }
-
-  // 6. OUTRAS DESPESAS (Geral, Motoboy, Aluguel, Limpeza, Salários, etc.)
   return "outros";
 }
 
@@ -249,8 +347,8 @@ export function classifyCostCenter(
  * a limitação de 92 dias imposta pela Takeat API (max_interval_limit).
  */
 function splitDateInterval(startStr: string, endStr: string, maxDays = 80): Array<{ start: string; end: string }> {
-  const dStart = new Date(startStr + "T00:00:00");
-  const dEnd = new Date(endStr + "T00:00:00");
+  const dStart = new Date(startStr + "T12:00:00Z");
+  const dEnd = new Date(endStr + "T12:00:00Z");
   if (isNaN(dStart.getTime()) || isNaN(dEnd.getTime()) || dStart > dEnd) {
     return [{ start: startStr, end: endStr }];
   }
@@ -265,7 +363,7 @@ function splitDateInterval(startStr: string, endStr: string, maxDays = 80): Arra
 
   while (curStart <= dEnd) {
     let curEnd = new Date(curStart);
-    curEnd.setDate(curEnd.getDate() + maxDays - 1);
+    curEnd.setUTCDate(curEnd.getUTCDate() + maxDays - 1);
     if (curEnd > dEnd) {
       curEnd = new Date(dEnd);
     }
@@ -276,7 +374,7 @@ function splitDateInterval(startStr: string, endStr: string, maxDays = 80): Arra
     });
 
     curStart = new Date(curEnd);
-    curStart.setDate(curStart.getDate() + 1);
+    curStart.setUTCDate(curStart.getUTCDate() + 1);
   }
 
   return slices;
@@ -285,7 +383,7 @@ function splitDateInterval(startStr: string, endStr: string, maxDays = 80): Arra
 export function computeSubcategories(items: CostCenterItem[]): CostCenterSubcategory[] {
   const map = new Map<string, { label: string; total: number; items: CostCenterItem[] }>();
   for (const it of items) {
-    const raw = (it.category || "Sem categoria").trim();
+    const raw = normalizeTakeatCategoryName(it.category);
     let clean = raw;
     if (clean.includes(":")) {
       const parts = clean.split(":");
@@ -295,14 +393,14 @@ export function computeSubcategories(items: CostCenterItem[]): CostCenterSubcate
       map.set(raw, { label: clean || raw, total: 0, items: [] });
     }
     const entry = map.get(raw)!;
-    entry.total += it.value;
+    entry.total = round2(entry.total + it.value);
     entry.items.push(it);
   }
   return Array.from(map.entries())
     .map(([rawCategory, data]) => ({
       rawCategory,
       label: data.label,
-      total: Math.round(data.total * 100) / 100,
+      total: round2(data.total),
       items: data.items,
     }))
     .sort((a, b) => b.total - a.total);
@@ -424,12 +522,12 @@ export async function fetchTakeatStoreOfficialRevenue(
       }
 
       return {
-        total: Math.round(total * 100) / 100,
+        total: round2(total),
         channels: {
-          table: Math.round(table * 100) / 100,
-          delivery: Math.round(delivery * 100) / 100,
-          ifood: Math.round(ifood * 100) / 100,
-          balcony: Math.round(balcony * 100) / 100,
+          table: round2(table),
+          delivery: round2(delivery),
+          ifood: round2(ifood),
+          balcony: round2(balcony),
         },
       };
     }
@@ -440,14 +538,228 @@ export async function fetchTakeatStoreOfficialRevenue(
   return null;
 }
 
+/**
+ * Busca lançamentos financeiros (saídas) diretamente do backend oficial do Gestor Takeat
+ * (backend-pdv-2.takeat.app/restaurants/cash-flows) usando exatamente o fuso da Bahia (UTC-3),
+ * garantindo 100% de paridade com o painel oficial do Gestor Takeat.
+ */
+async function fetchTakeatPdvStoreExpenses(
+  store: { id: string; name: string; slugKey: string },
+  slices: Array<{ start: string; end: string }>,
+  dateType: "due_date" | "competence_date"
+): Promise<CostCenterItem[] | null> {
+  let token = await getTakeatPdvToken(store.slugKey);
+  if (!token) return null;
+
+  const creds = getDefaultTakeatCredentials(store.slugKey);
+  const bases = ["https://backend-pdv-2.takeat.app", "https://backend-pdv.takeat.app"];
+  const collected: CostCenterItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const slice of slices) {
+    const { startIso, endIso } = toBahiaReportIsoRange(slice.start, slice.end);
+    const params = new URLSearchParams({
+      start_date: startIso,
+      end_date: endIso,
+      date_type: dateType,
+    });
+
+    let sliceData: any = null;
+
+    for (const base of bases) {
+      const url = `${base}/restaurants/cash-flows?${params.toString()}`;
+      try {
+        let res = await fetch(url, {
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+        });
+        if (res.status === 401 && creds?.email && creds?.password) {
+          cachedPdvStoreTokens.delete(store.slugKey);
+          const fresh = await authenticateTakeat(creds.email, creds.password).catch(() => null);
+          if (fresh?.token) {
+            token = fresh.token;
+            cachedPdvStoreTokens.set(store.slugKey, {
+              token,
+              expiresAt: Date.now() + 20 * 60 * 1000,
+            });
+            res = await fetch(url, {
+              headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+            });
+          }
+        }
+        if (res.ok) {
+          sliceData = await res.json();
+          break;
+        }
+      } catch {
+        // tenta cluster secundário
+      }
+    }
+
+    if (!sliceData || !Array.isArray(sliceData.cash_flows)) {
+      return null;
+    }
+
+    for (const item of sliceData.cash_flows) {
+      if (!item || item.is_earning || item.deleted_at) continue;
+      if (item.counts_for_result === false) continue;
+
+      const children =
+        Array.isArray(item.cash_flows) && item.cash_flows.length > 0
+          ? item.cash_flows
+          : Array.isArray(item.items) && item.items.length > 0
+            ? item.items
+            : null;
+      const targetList = children || [item];
+
+      for (const target of targetList) {
+        if (!target || target.deleted_at || target.is_earning) continue;
+        if (target.counts_for_result === false) continue;
+
+        const val = parseFloat(String(target.value ?? "0"));
+        if (isNaN(val) || val <= 0) continue;
+
+        const itemId = Number(target.id || item.id || 0);
+        const dedupKey = itemId ? `${store.id}:${itemId}` : `${store.id}:${target.description}:${val}:${target.due_date}`;
+        if (seenIds.has(dedupKey)) continue;
+        seenIds.add(dedupKey);
+
+        const catSubObj = target.cash_flow_category_subcategory || item.cash_flow_category_subcategory;
+        const catGroup = String(catSubObj?.cash_flow_category?.name || "").trim();
+        const catSub = String(catSubObj?.cash_flow_subcategory?.name || "").trim();
+        const rawCategory = normalizeTakeatCategoryName(
+          catGroup && catSub
+            ? `${catGroup}: ${catSub}`
+            : target.text || target.category || item.text || item.category || catSub || catGroup || ""
+        );
+
+        const desc = String(target.description || item.description || "").trim();
+        const prov = String(
+          target.provider?.name ||
+            target.provider?.fantasy_name ||
+            target.provider_name ||
+            item.provider?.name ||
+            item.provider?.fantasy_name ||
+            item.provider_name ||
+            ""
+        ).trim();
+
+        const matchedKey = classifyCostCenter(rawCategory, desc, prov);
+
+        collected.push({
+          id: itemId,
+          storeId: store.id,
+          storeName: store.name,
+          description: desc || "Sem descrição",
+          value: round2(val),
+          dueDate: isoToBahiaDate(target.due_date || item.due_date),
+          competenceDate: isoToBahiaDate(target.competence_date || item.competence_date),
+          category: rawCategory,
+          provider: prov,
+          paid: Boolean(target.paid !== undefined ? target.paid : item.paid),
+          costCenterKey: matchedKey,
+        });
+      }
+    }
+  }
+
+  return collected;
+}
+
+/**
+ * Fallback via API Pública Multilojas (usada para unidades sem login PDV local, como Central e Tios).
+ */
+async function fetchTakeatPublicApiStoreExpenses(
+  token: string,
+  store: { id: string; name: string },
+  slices: Array<{ start: string; end: string }>,
+  dateType: "due_date" | "competence_date"
+): Promise<CostCenterItem[]> {
+  const collected: CostCenterItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const slice of slices) {
+    let offset = 0;
+
+    while (true) {
+      const expParams = new URLSearchParams({
+        restaurant_id: store.id,
+        start_date: slice.start,
+        end_date: slice.end,
+        is_earning: "false",
+        date_type: dateType,
+        offset: offset.toString(),
+      });
+
+      const expRes = await fetch(
+        `https://public-api.takeat.app/v1/financial/cash-flows?${expParams.toString()}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+
+      if (!expRes.ok) break;
+
+      const expData = await expRes.json();
+      const flows: any[] = Array.isArray(expData.cash_flows) ? expData.cash_flows : [];
+
+      for (const item of flows) {
+        if (!item || item.counts_for_result === false || item.deleted_at) continue;
+
+        const hasChildren = Array.isArray(item.items) && item.items.length > 0;
+        const targetList = hasChildren ? item.items : [item];
+
+        for (const target of targetList) {
+          if (!target || target.counts_for_result === false || target.deleted_at) continue;
+
+          const val = parseFloat(String(target.value ?? "0"));
+          if (isNaN(val) || val <= 0) continue;
+
+          const itemId = Number(target.id || item.id || 0);
+          const dedupKey = itemId ? `${store.id}:${itemId}` : `${store.id}:${target.description}:${val}:${target.due_date}`;
+          if (seenIds.has(dedupKey)) continue;
+          seenIds.add(dedupKey);
+
+          const rawCategory = normalizeTakeatCategoryName(target.category || item.category || "");
+          const desc = String(target.description || item.description || "").trim();
+          const prov = String(
+            target.provider_name ||
+              item.provider_name ||
+              target.provider?.name ||
+              item.provider?.name ||
+              ""
+          ).trim();
+
+          const matchedKey = classifyCostCenter(rawCategory, desc, prov);
+
+          collected.push({
+            id: itemId,
+            storeId: store.id,
+            storeName: store.name,
+            description: desc || "Sem descrição",
+            value: round2(val),
+            dueDate: isoToBahiaDate(target.due_date || item.due_date),
+            competenceDate: isoToBahiaDate(target.competence_date || item.competence_date),
+            category: rawCategory,
+            provider: prov,
+            paid: Boolean(target.paid !== undefined ? target.paid : item.paid),
+            costCenterKey: matchedKey,
+          });
+        }
+      }
+
+      const remaining = Number(expData.remaining || 0);
+      if (remaining <= 0 || flows.length === 0) break;
+      offset += flows.length;
+    }
+  }
+
+  return collected;
+}
+
 export async function fetchCmvData(
   startDate: string,
   endDate: string,
   unitParam: string = "all",
   dateType: "due_date" | "competence_date" = "due_date"
 ): Promise<CmvApiResponse> {
-  const token = await getTakeatAccessToken();
-
   let targetStores: Array<{ id: string; name: string; slugKey?: string }> = [];
 
   const normUnit = unitParam.toLowerCase();
@@ -463,6 +775,12 @@ export async function fetchCmvData(
       targetStores = [{ id: unitParam, name: `Loja ${unitParam}` }];
     }
   }
+
+  let publicTokenPromise: Promise<string> | null = null;
+  const ensurePublicToken = () => {
+    if (!publicTokenPromise) publicTokenPromise = getTakeatAccessToken();
+    return publicTokenPromise;
+  };
 
   let globalFaturamento = 0;
   const storeResults: StoreResult[] = [];
@@ -480,120 +798,73 @@ export async function fetchCmvData(
   for (const store of targetStores) {
     let storeRevenue = 0;
     let storeChannels: ChannelBreakdown | undefined = undefined;
-    const storeItems: CostCenterItem[] = [];
     const storeCostCenters = createEmptyCostCenters();
 
-    // 1. Tenta obter o faturamento oficial 100% fiel da Takeat (general-cards),
-    // exatamente idêntico ao painel oficial do Gestor Takeat (https://gestor.takeat.app/reports/main)
+    // 1. Faturamento oficial 100% fiel do painel Gestor Takeat (general-cards em horário da Bahia)
     if (store.slugKey) {
       const official = await fetchTakeatStoreOfficialRevenue(store.slugKey, startDate, endDate);
       if (official && official.total >= 0) {
         storeRevenue = official.total;
         storeChannels = official.channels;
-        globalChannels.table += official.channels.table;
-        globalChannels.delivery += official.channels.delivery;
-        globalChannels.ifood += official.channels.ifood;
-        globalChannels.balcony += official.channels.balcony;
+        globalChannels.table = round2(globalChannels.table + official.channels.table);
+        globalChannels.delivery = round2(globalChannels.delivery + official.channels.delivery);
+        globalChannels.ifood = round2(globalChannels.ifood + official.channels.ifood);
+        globalChannels.balcony = round2(globalChannels.balcony + official.channels.balcony);
       }
     }
 
-    // Percorre cada fatia de data (suporta períodos arbitrários sem o limite de 92 dias)
-    for (const slice of slices) {
-      // Se não obteve via relatório oficial de vendas general-cards, busca via cash-flows
-      if (storeRevenue === 0 && store.id !== "121908") {
-        const revenueParams = new URLSearchParams({
-          restaurant_id: store.id,
-          start_date: slice.start,
-          end_date: slice.end,
-          is_earning: "true",
-          date_type: dateType,
-        });
-
-        try {
+    // Fallback de receita via cash-flows públicos apenas se a loja não tiver credenciais PDV (ex.: Tios)
+    if (storeRevenue === 0 && store.id !== "121908") {
+      try {
+        const pubToken = await ensurePublicToken();
+        for (const slice of slices) {
+          const revenueParams = new URLSearchParams({
+            restaurant_id: store.id,
+            start_date: slice.start,
+            end_date: slice.end,
+            is_earning: "true",
+            date_type: dateType,
+          });
           const revRes = await fetch(
             `https://public-api.takeat.app/v1/financial/cash-flows?${revenueParams.toString()}`,
-            { headers: { Authorization: `Bearer ${token}` } }
+            { headers: { Authorization: `Bearer ${pubToken}` } }
           );
-
           if (revRes.ok) {
             const revData = await revRes.json();
-            storeRevenue += parseFloat(revData.totals?.total_earnings || "0");
-          }
-        } catch (e) {
-          console.warn(`Aviso ao consultar receita loja ${store.name} fatia ${slice.start}:`, e);
-        }
-      }
-
-      // 2. Despesas com paginação completa (coleta 100% de todos os lançamentos)
-      let offset = 0;
-      const limit = 100;
-
-      while (true) {
-        const expParams = new URLSearchParams({
-          restaurant_id: store.id,
-          start_date: slice.start,
-          end_date: slice.end,
-          is_earning: "false",
-          date_type: dateType,
-          offset: offset.toString(),
-        });
-
-        const expRes = await fetch(
-          `https://public-api.takeat.app/v1/financial/cash-flows?${expParams.toString()}`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-
-        if (!expRes.ok) break;
-
-        const expData = await expRes.json();
-        const flows: any[] = expData.cash_flows || [];
-
-        for (const item of flows) {
-          const hasChildren = Array.isArray(item.items) && item.items.length > 0;
-          const targetList = hasChildren ? item.items : [item];
-
-          for (const target of targetList) {
-            const val = parseFloat(target.value || "0");
-            if (isNaN(val) || val <= 0) continue;
-
-            const rawCategory = target.category || item.category || "";
-            const desc = target.description || item.description || "";
-            const prov =
-              target.provider_name ||
-              item.provider_name ||
-              (target.provider?.name ?? item.provider?.name ?? "");
-
-            const matchedKey = classifyCostCenter(rawCategory, desc, prov);
-
-            const formattedItem: CostCenterItem = {
-              id: target.id || item.id,
-              storeId: store.id,
-              storeName: store.name,
-              description: desc || "Sem descrição",
-              value: val,
-              dueDate: target.due_date || item.due_date || "",
-              competenceDate: target.competence_date || item.competence_date || "",
-              category: rawCategory || "Sem categoria",
-              provider: prov,
-              paid: Boolean(target.paid !== undefined ? target.paid : item.paid),
-              costCenterKey: matchedKey,
-            };
-
-            storeCostCenters[matchedKey].total += val;
-            storeCostCenters[matchedKey].items.push(formattedItem);
-
-            globalCostCenters[matchedKey].total += val;
-            globalCostCenters[matchedKey].items.push(formattedItem);
-
-            storeItems.push(formattedItem);
-            globalAllExpensesTotal += val;
+            storeRevenue = round2(storeRevenue + parseFloat(revData.totals?.total_earnings || "0"));
           }
         }
-
-        const remaining = expData.remaining || 0;
-        if (remaining <= 0 || flows.length === 0) break;
-        offset += limit;
+      } catch (e) {
+        console.warn(`Aviso ao consultar receita loja ${store.name}:`, e);
       }
+    }
+
+    // 2. Despesas oficiais: prioriza o backend oficial do Gestor Takeat (Bahia UTC-3, 100% fiel ao painel)
+    // e usa a API pública Multilojas como fallback para unidades sem login PDV (Central / Tios).
+    let storeItems: CostCenterItem[] | null = null;
+    if (store.slugKey && getDefaultTakeatCredentials(store.slugKey)) {
+      storeItems = await fetchTakeatPdvStoreExpenses(
+        { id: store.id, name: store.name, slugKey: store.slugKey },
+        slices,
+        dateType
+      );
+    }
+
+    if (!storeItems) {
+      const pubToken = await ensurePublicToken();
+      storeItems = await fetchTakeatPublicApiStoreExpenses(pubToken, store, slices, dateType);
+    }
+
+    for (const formattedItem of storeItems) {
+      const matchedKey = formattedItem.costCenterKey;
+
+      storeCostCenters[matchedKey].total = round2(storeCostCenters[matchedKey].total + formattedItem.value);
+      storeCostCenters[matchedKey].items.push(formattedItem);
+
+      globalCostCenters[matchedKey].total = round2(globalCostCenters[matchedKey].total + formattedItem.value);
+      globalCostCenters[matchedKey].items.push(formattedItem);
+
+      globalAllExpensesTotal = round2(globalAllExpensesTotal + formattedItem.value);
     }
 
     // Fallback: se storeRevenue for 0 e houver faturamento local registrado no store.ts, utiliza
@@ -606,19 +877,20 @@ export async function fetchCmvData(
         });
         const localSum = matched.reduce((acc, cur) => acc + (cur.netRevenue || cur.grossRevenue || 0), 0);
         if (localSum > 0) {
-          storeRevenue = localSum;
+          storeRevenue = round2(localSum);
         }
       } catch {}
     }
 
-    globalFaturamento += storeRevenue;
+    globalFaturamento = round2(globalFaturamento + storeRevenue);
 
     // Total padrão do CMV (Bebida + Embalagem + M. Prima + C. Produção)
-    const storeTotalInsumos =
+    const storeTotalInsumos = round2(
       storeCostCenters.bebida.total +
-      storeCostCenters.embalagem.total +
-      storeCostCenters.mPrima.total +
-      storeCostCenters.cProducao.total;
+        storeCostCenters.embalagem.total +
+        storeCostCenters.mPrima.total +
+        storeCostCenters.cProducao.total
+    );
 
     const storeCmvPercent =
       storeRevenue > 0 ? (storeTotalInsumos / storeRevenue) * 100 : 0;
@@ -642,11 +914,12 @@ export async function fetchCmvData(
     });
   }
 
-  const globalTotalInsumos =
+  const globalTotalInsumos = round2(
     globalCostCenters.bebida.total +
-    globalCostCenters.embalagem.total +
-    globalCostCenters.mPrima.total +
-    globalCostCenters.cProducao.total;
+      globalCostCenters.embalagem.total +
+      globalCostCenters.mPrima.total +
+      globalCostCenters.cProducao.total
+  );
 
   const globalCmvPercent =
     globalFaturamento > 0 ? (globalTotalInsumos / globalFaturamento) * 100 : 0;
