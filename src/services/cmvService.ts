@@ -1,5 +1,7 @@
 import { store as managementStore } from "@/services/store";
 import { getDefaultTakeatCredentials } from "@/config/takeatCredentials";
+import { HOUSE190_WORKER_URL } from "@/config/worker";
+import { auth } from "@/lib/firebase";
 import { authenticateTakeat, fetchTakeatGeneralCards } from "@/services/takeatService";
 
 export type CostCenterKey =
@@ -85,6 +87,7 @@ export const TAKEAT_STORES: Record<string, { id: string; name: string }> = {
   eunapolis: { id: "97686", name: "House 190 Eunápolis" },
   teixeira: { id: "94485", name: "House 190 Hamburgueria" },
   foodpark: { id: "92142", name: "House Food Park" },
+  itamaraju: { id: "142083", name: "House Food Park Itamaraju" },
   central: { id: "121908", name: "Central Alimentos" },
   tios: { id: "166711", name: "Tios Rockets Pizzaria" },
 };
@@ -130,25 +133,19 @@ export async function getTakeatAccessToken(): Promise<string> {
     return cachedToken.token;
   }
 
-  if (typeof window !== "undefined") {
-    try {
-      const saved = localStorage.getItem("takeat_access_token");
-      const exp = localStorage.getItem("takeat_token_exp");
-      if (saved && exp && Number(exp) > now + 60000) {
-        cachedToken = { token: saved, expiresAt: Number(exp) };
-        return saved;
-      }
-    } catch {}
-  }
-
-  const apiKey =
+  const apiKey = (
     process.env.NEXT_PUBLIC_TAKEAT_API_KEY ||
     process.env.TAKEAT_API_KEY ||
-    "tk_live_83cf34_0d5e44ebf3c422b2eefe9a6da7cd54975c43f18067e71a2ec8c1983fc42fe4ce";
+    ""
+  ).trim();
+
+  if (!apiKey) {
+    throw new Error("Chave API Multilojas Takeat gerenciada via Cloudflare Worker.");
+  }
 
   const body = new URLSearchParams({
     grant_type: "api_key",
-    api_key: apiKey.trim(),
+    api_key: apiKey,
   });
 
   const response = await fetch("https://public-api.takeat.app/oauth/token", {
@@ -169,14 +166,62 @@ export async function getTakeatAccessToken(): Promise<string> {
     expiresAt: now + expiresInMs,
   };
 
-  if (typeof window !== "undefined") {
+  return data.access_token;
+}
+
+async function fetchTakeatPublicCashFlowsPage(params: {
+  restaurantId: string;
+  startDate: string;
+  endDate: string;
+  isEarning: boolean;
+  dateType: "due_date" | "competence_date";
+  offset?: number;
+}): Promise<any | null> {
+  // 1. No navegador autenticado: usa o proxy seguro no Cloudflare Worker (a chave Multilojas nunca vai ao código público)
+  if (typeof window !== "undefined" && auth.currentUser) {
     try {
-      localStorage.setItem("takeat_access_token", data.access_token);
-      localStorage.setItem("takeat_token_exp", String(now + expiresInMs));
-    } catch {}
+      const idToken = await auth.currentUser.getIdToken();
+      const res = await fetch(`${HOUSE190_WORKER_URL}/takeat/cash-flows`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          restaurantId: params.restaurantId,
+          startDate: params.startDate,
+          endDate: params.endDate,
+          isEarning: params.isEarning,
+          dateType: params.dateType,
+          offset: params.offset || 0,
+        }),
+      });
+      if (!res.ok) return null;
+      return await res.json().catch(() => null);
+    } catch {
+      return null;
+    }
   }
 
-  return data.access_token;
+  // 2. Ambiente servidor/CLI com TAKEAT_API_KEY em variável de ambiente
+  try {
+    const token = await getTakeatAccessToken();
+    const qs = new URLSearchParams({
+      restaurant_id: params.restaurantId,
+      start_date: params.startDate,
+      end_date: params.endDate,
+      is_earning: params.isEarning ? "true" : "false",
+      date_type: params.dateType,
+      offset: String(params.offset || 0),
+    });
+    const res = await fetch(`https://public-api.takeat.app/v1/financial/cash-flows?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    return await res.json().catch(() => null);
+  } catch {
+    return null;
+  }
 }
 
 async function getTakeatPdvToken(storeSlug: string): Promise<string | null> {
@@ -666,10 +711,10 @@ async function fetchTakeatPdvStoreExpenses(
 }
 
 /**
- * Fallback via API Pública Multilojas (usada para unidades sem login PDV local, como Central e Tios).
+ * Fallback via API Pública Multilojas (via proxy autenticado no Cloudflare Worker,
+ * usado para unidades sem login PDV local, como Itamaraju / Central / Tios).
  */
 async function fetchTakeatPublicApiStoreExpenses(
-  token: string,
   store: { id: string; name: string },
   slices: Array<{ start: string; end: string }>,
   dateType: "due_date" | "competence_date"
@@ -681,23 +726,16 @@ async function fetchTakeatPublicApiStoreExpenses(
     let offset = 0;
 
     while (true) {
-      const expParams = new URLSearchParams({
-        restaurant_id: store.id,
-        start_date: slice.start,
-        end_date: slice.end,
-        is_earning: "false",
-        date_type: dateType,
-        offset: offset.toString(),
+      const expData = await fetchTakeatPublicCashFlowsPage({
+        restaurantId: store.id,
+        startDate: slice.start,
+        endDate: slice.end,
+        isEarning: false,
+        dateType,
+        offset,
       });
 
-      const expRes = await fetch(
-        `https://public-api.takeat.app/v1/financial/cash-flows?${expParams.toString()}`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-
-      if (!expRes.ok) break;
-
-      const expData = await expRes.json();
+      if (!expData) break;
       const flows: any[] = Array.isArray(expData.cash_flows) ? expData.cash_flows : [];
 
       for (const item of flows) {
@@ -776,12 +814,6 @@ export async function fetchCmvData(
     }
   }
 
-  let publicTokenPromise: Promise<string> | null = null;
-  const ensurePublicToken = () => {
-    if (!publicTokenPromise) publicTokenPromise = getTakeatAccessToken();
-    return publicTokenPromise;
-  };
-
   let globalFaturamento = 0;
   const storeResults: StoreResult[] = [];
   const globalCostCenters = createEmptyCostCenters();
@@ -813,24 +845,18 @@ export async function fetchCmvData(
       }
     }
 
-    // Fallback de receita via cash-flows públicos apenas se a loja não tiver credenciais PDV (ex.: Tios)
+    // Fallback de receita via cash-flows públicos (proxy Cloudflare) para lojas sem credenciais PDV (ex.: Itamaraju)
     if (storeRevenue === 0 && store.id !== "121908") {
       try {
-        const pubToken = await ensurePublicToken();
         for (const slice of slices) {
-          const revenueParams = new URLSearchParams({
-            restaurant_id: store.id,
-            start_date: slice.start,
-            end_date: slice.end,
-            is_earning: "true",
-            date_type: dateType,
+          const revData = await fetchTakeatPublicCashFlowsPage({
+            restaurantId: store.id,
+            startDate: slice.start,
+            endDate: slice.end,
+            isEarning: true,
+            dateType,
           });
-          const revRes = await fetch(
-            `https://public-api.takeat.app/v1/financial/cash-flows?${revenueParams.toString()}`,
-            { headers: { Authorization: `Bearer ${pubToken}` } }
-          );
-          if (revRes.ok) {
-            const revData = await revRes.json();
+          if (revData) {
             storeRevenue = round2(storeRevenue + parseFloat(revData.totals?.total_earnings || "0"));
           }
         }
@@ -840,7 +866,7 @@ export async function fetchCmvData(
     }
 
     // 2. Despesas oficiais: prioriza o backend oficial do Gestor Takeat (Bahia UTC-3, 100% fiel ao painel)
-    // e usa a API pública Multilojas como fallback para unidades sem login PDV (Central / Tios).
+    // e usa o proxy da API pública Multilojas como fallback para unidades sem login PDV.
     let storeItems: CostCenterItem[] | null = null;
     if (store.slugKey && getDefaultTakeatCredentials(store.slugKey)) {
       storeItems = await fetchTakeatPdvStoreExpenses(
@@ -851,8 +877,7 @@ export async function fetchCmvData(
     }
 
     if (!storeItems) {
-      const pubToken = await ensurePublicToken();
-      storeItems = await fetchTakeatPublicApiStoreExpenses(pubToken, store, slices, dateType);
+      storeItems = await fetchTakeatPublicApiStoreExpenses(store, slices, dateType);
     }
 
     for (const formattedItem of storeItems) {

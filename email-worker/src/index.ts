@@ -22,13 +22,40 @@ function isAllowedOrigin(origin: string | null): boolean {
 }
 
 const FOLGAS_WORKER_URL = "https://house-folgas-notifications.brunohouse.workers.dev";
+const TAKEAT_PUBLIC_API_BASE = "https://public-api.takeat.app";
+
+let cachedTakeatMultistoreToken: { token: string; expiresAt: number } | null = null;
 
 type EmailEnv = Env & {
   GOOGLE_SCRIPT_URL: string;
   GOOGLE_SCRIPT_SECRET: string;
   FOLGAS_WORKER_SECRET?: string;
   FOLGAS_NOTIFICATIONS?: Fetcher;
+  TAKEAT_MULTISTORE_API_KEY?: string;
 };
+
+async function getTakeatMultistoreToken(env: EmailEnv, forceRefresh = false): Promise<string> {
+  const apiKey = String(env.TAKEAT_MULTISTORE_API_KEY || "").trim();
+  if (!apiKey) throw new Error("takeat_multistore_not_configured");
+  const now = Date.now();
+  if (!forceRefresh && cachedTakeatMultistoreToken && cachedTakeatMultistoreToken.expiresAt > now + 60000) {
+    return cachedTakeatMultistoreToken.token;
+  }
+  const res = await fetch(`${TAKEAT_PUBLIC_API_BASE}/oauth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "api_key", api_key: apiKey }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`takeat_oauth_http_${res.status}`);
+  const data = (await res.json()) as { access_token?: string; expires_in?: number };
+  if (!data?.access_token) throw new Error("takeat_oauth_missing_token");
+  cachedTakeatMultistoreToken = {
+    token: data.access_token,
+    expiresAt: now + Math.max(60, Number(data.expires_in || 900)) * 1000,
+  };
+  return data.access_token;
+}
 
 type NotificationPayload = {
   eventId: string;
@@ -239,7 +266,7 @@ export default {
     }
     if (!isAllowedOrigin(origin)) return jsonResponse({ error: "origin_not_allowed" }, 403, origin);
     const url = new URL(request.url);
-    if (request.method !== "POST" || !["/notifications/email", "/notifications/directory", "/files/upload", "/files/download", "/sheets/sync", "/cash-event-relay"].includes(url.pathname)) {
+    if (request.method !== "POST" || !["/notifications/email", "/notifications/directory", "/files/upload", "/files/download", "/sheets/sync", "/cash-event-relay", "/takeat/cash-flows"].includes(url.pathname)) {
       return jsonResponse({ error: "not_found" }, 404, origin);
     }
     const contentLength = Number(request.headers.get("Content-Length") || "0");
@@ -391,6 +418,56 @@ export default {
           const reason = relayErr instanceof Error ? relayErr.message : String(relayErr || "unknown");
           console.error(JSON.stringify({ event: "cash_relay_error", reason, eventKind, unitId, userId: verifiedUser.userId }));
           return jsonResponse({ ok: false, reason: "relay_failed", details: reason.slice(0, 200) }, 502, origin);
+        }
+      }
+
+      if (url.pathname === "/takeat/cash-flows") {
+        const p = (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>;
+        const restaurantId = String(p.restaurantId || "").trim();
+        const startDate = String(p.startDate || "").trim();
+        const endDate = String(p.endDate || "").trim();
+        const isEarning = p.isEarning === true || p.isEarning === "true";
+        const dateType = p.dateType === "competence_date" ? "competence_date" : "due_date";
+        const offset = Math.max(0, Math.floor(Number(p.offset || 0) || 0));
+
+        if (!/^\d{4,10}$/.test(restaurantId) || !/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+          return jsonResponse({ error: "invalid_takeat_params" }, 400, origin);
+        }
+
+        const qs = new URLSearchParams({
+          restaurant_id: restaurantId,
+          start_date: startDate,
+          end_date: endDate,
+          is_earning: isEarning ? "true" : "false",
+          date_type: dateType,
+          offset: String(offset),
+        });
+
+        try {
+          let takeatToken = await getTakeatMultistoreToken(env);
+          let upRes = await fetch(`${TAKEAT_PUBLIC_API_BASE}/v1/financial/cash-flows?${qs.toString()}`, {
+            headers: { Authorization: `Bearer ${takeatToken}`, Accept: "application/json" },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (upRes.status === 401) {
+            takeatToken = await getTakeatMultistoreToken(env, true);
+            upRes = await fetch(`${TAKEAT_PUBLIC_API_BASE}/v1/financial/cash-flows?${qs.toString()}`, {
+              headers: { Authorization: `Bearer ${takeatToken}`, Accept: "application/json" },
+              signal: AbortSignal.timeout(15000),
+            });
+          }
+          const bodyJson = await upRes.json().catch(() => null);
+          if (!upRes.ok) {
+            return jsonResponse(
+              { error: "takeat_upstream_error", status: upRes.status, details: bodyJson },
+              upRes.status === 403 || upRes.status === 404 ? upRes.status : 502,
+              origin
+            );
+          }
+          return jsonResponse(bodyJson || {}, 200, origin);
+        } catch (tkErr) {
+          const reason = tkErr instanceof Error ? tkErr.message : String(tkErr || "unknown");
+          return jsonResponse({ error: "takeat_proxy_failed", reason }, 502, origin);
         }
       }
 

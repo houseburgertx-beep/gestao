@@ -47,6 +47,7 @@ const STORE_TABS = [
   { id: "eunapolis", label: "House 190 Eunápolis" },
   { id: "teixeira", label: "House 190 Hamburgueria" },
   { id: "foodpark", label: "House Food Park" },
+  { id: "itamaraju", label: "House Food Park Itamaraju" },
   { id: "central", label: "Central Alimentos" },
   { id: "tios", label: "Tios Rockets Pizzaria" },
 ];
